@@ -35,6 +35,45 @@ jobs:
           done
           echo "core frameworks OK: $n"
 
+      - name: Provide the two packages the project expects in Dependencies/
+        run: |
+          set -eu
+          clone_at() {
+            name="$1"; url="$2"; sha="$3"
+            if [ -d "Dependencies/$name" ]; then
+              echo "already present: $name"
+              return 0
+            fi
+            git init -q "Dependencies/$name"
+            git -C "Dependencies/$name" remote add origin "$url"
+            if ! git -C "Dependencies/$name" fetch -q --depth 1 origin "$sha" 2>/dev/null; then
+              git -C "Dependencies/$name" fetch -q origin
+            fi
+            git -C "Dependencies/$name" checkout -q "$sha" 2>/dev/null || git -C "Dependencies/$name" checkout -q FETCH_HEAD
+            if [ ! -f "Dependencies/$name/Package.swift" ]; then
+              echo "::error title=missing package::$name has no Package.swift"
+              exit 1
+            fi
+            echo "$name at $(git -C "Dependencies/$name" rev-parse --short HEAD)"
+          }
+          clone_at HXPhotoPicker https://github.com/Daiuno/HXPhotoPicker.git 722de24e6bbe9c175e0abeaf2fe9375f243d2f87
+          clone_at Device https://github.com/Daiuno/Device.git d5721be56fa0d5abcc2c89e227f5759c2c4cb5c6
+          missing=0
+          rels=$(grep -o 'relativePath = [^;]*;' ManicEmu/ManicEmu.xcodeproj/project.pbxproj | sed -e 's/.*= //' -e 's/;$//')
+          rels="$rels $(grep -o 'repositoryURL = "\.\./[^"]*"' ManicEmu/ManicEmu.xcodeproj/project.pbxproj | sed -e 's/repositoryURL = "//' -e 's/"$//')"
+          for rel in $rels; do
+            if [ ! -d "ManicEmu/$rel" ]; then
+              echo "MISSING local package: $rel"
+              missing=1
+            fi
+          done
+          if [ "$missing" = "1" ]; then
+            echo "::error title=local packages missing::see the MISSING lines in this step"
+            exit 1
+          fi
+          echo "all local package paths present"
+          ls Dependencies
+
       - name: Swap in the upstream Azahar core
         run: |
           set -eux
@@ -181,6 +220,6 @@ jobs:
           }
           emit "3GX step output" "$RUNNER_TEMP/3gx.log"
           if [ -f "$RUNNER_TEMP/build.log" ]; then
-            msg=$(grep -E 'error:|fatal error:|BUILD FAILED|Undefined symbol' "$RUNNER_TEMP/build.log" | head -15 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+            msg=$(grep -A 12 -E 'Could not resolve package dependencies|error:|fatal error:|BUILD FAILED|Undefined symbol' "$RUNNER_TEMP/build.log" | head -40 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
             echo "::error title=build errors::$msg"
           fi
