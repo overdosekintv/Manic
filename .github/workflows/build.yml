@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -35,7 +35,7 @@ jobs:
           done
           echo "core frameworks OK: $n"
 
-      - name: Provide the two packages the project expects in Dependencies/
+      - name: Provide the packages the project expects in Dependencies/
         run: |
           set -eu
           clone_at() {
@@ -46,21 +46,36 @@ jobs:
             fi
             git init -q "Dependencies/$name"
             git -C "Dependencies/$name" remote add origin "$url"
-            if ! git -C "Dependencies/$name" fetch -q --depth 1 origin "$sha" 2>/dev/null; then
-              git -C "Dependencies/$name" fetch -q origin
-            fi
-            git -C "Dependencies/$name" checkout -q "$sha" 2>/dev/null || git -C "Dependencies/$name" checkout -q FETCH_HEAD
+            git -C "Dependencies/$name" fetch -q --depth 1 origin "$sha"
+            git -C "Dependencies/$name" checkout -q FETCH_HEAD
             if [ ! -f "Dependencies/$name/Package.swift" ]; then
               echo "::error title=missing package::$name has no Package.swift"
               exit 1
             fi
             echo "$name at $(git -C "Dependencies/$name" rev-parse --short HEAD)"
           }
+          DEV_SHA=$(git ls-remote https://github.com/Daiuno/Device.git refs/heads/master | cut -f1)
+          echo "Daiuno/Device master = $DEV_SHA"
+          if [ -z "$DEV_SHA" ]; then
+            echo "::error title=Device repo::could not read master"
+            exit 1
+          fi
+          clone_at Device https://github.com/Daiuno/Device.git "$DEV_SHA"
           clone_at HXPhotoPicker https://github.com/Daiuno/HXPhotoPicker.git 722de24e6bbe9c175e0abeaf2fe9375f243d2f87
-          clone_at Device https://github.com/Daiuno/Device.git d5721be56fa0d5abcc2c89e227f5759c2c4cb5c6
+          python3 - <<'PY'
+          import json
+          p = "ManicEmu/ManicEmu.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+          d = json.load(open(p))
+          before = len(d["pins"])
+          dropped = [x["identity"] for x in d["pins"] if x.get("identity") == "device"]
+          d["pins"] = [x for x in d["pins"] if x.get("identity") != "device"]
+          json.dump(d, open(p, "w"), indent=2)
+          print("::notice title=Package.resolved::dropped stale pin %s; pins %d -> %d"
+                % (dropped, before, len(d["pins"])))
+          PY
           missing=0
           rels=$(grep -o 'relativePath = [^;]*;' ManicEmu/ManicEmu.xcodeproj/project.pbxproj | sed -e 's/.*= //' -e 's/;$//')
-          rels="$rels $(grep -o 'repositoryURL = "\.\./[^"]*"' ManicEmu/ManicEmu.xcodeproj/project.pbxproj | sed -e 's/repositoryURL = "//' -e 's/"$//')"
+          rels="$rels $(grep -o 'repositoryURL = [^;]*;' ManicEmu/ManicEmu.xcodeproj/project.pbxproj | sed -e 's/repositoryURL = //' -e 's/;$//' -e 's/\"//g' | grep '^\.\.' || true)"
           for rel in $rels; do
             if [ ! -d "ManicEmu/$rel" ]; then
               echo "MISSING local package: $rel"
@@ -207,6 +222,22 @@ jobs:
           name: ManicEmu-allinone-ipa
           path: ${{ runner.temp }}/ManicEmu-allinone.ipa
           retention-days: 7
+
+      - name: Publish the IPA as a release asset
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          TAG="build-$(date -u +%Y%m%d-%H%M%S)"
+          if gh release create "$TAG" "$RUNNER_TEMP/ManicEmu-allinone.ipa" \
+               --title "ManicEmu all-in-one $TAG" \
+               --notes "ManicEmu + upstream Azahar core + 60Hz cap + 3GX loader enabled"; then
+            echo "::notice title=release published::tag $TAG"
+          else
+            echo "release upload failed (token may be read-only); the artifact above is still available"
+          fi
 
       - name: Report failure as annotations
         if: failure()
