@@ -1,0 +1,186 @@
+name: Build ManicEmu all-in-one
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      - name: Checkout (submodules + LFS)
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+          submodules: recursive
+
+      - name: Xcode version
+        run: xcodebuild -version
+
+      - name: Check core binaries were really fetched (LFS)
+        run: |
+          set -eu
+          n=0
+          for f in Cores/*.framework; do
+            bin="$f/$(basename "$f" .framework)"
+            sz=$(stat -f%z "$bin" 2>/dev/null || echo 0)
+            if [ "$sz" -lt 100000 ]; then
+              echo "NOT FETCHED: $bin ($sz bytes)"
+              exit 1
+            fi
+            n=$((n+1))
+          done
+          echo "core frameworks OK: $n"
+
+      - name: Swap in the upstream Azahar core
+        run: |
+          set -eux
+          curl -fL --retry 3 -o "$RUNNER_TEMP/azahar.zip" \
+            https://buildbot.libretro.com/nightly/apple/ios-arm64/latest/azahar_libretro.dylib.zip
+          unzip -o -q "$RUNNER_TEMP/azahar.zip" -d "$RUNNER_TEMP/azahar"
+          DYLIB=$(ls "$RUNNER_TEMP"/azahar/*.dylib | head -1)
+          file "$DYLIB"
+          cp "$DYLIB" Cores/azahar.libretro.framework/azahar.libretro
+          ls -la Cores/azahar.libretro.framework/
+
+      - name: Enable the 3GX plugin loader in the Azahar core
+        run: |
+          set -o pipefail
+          python3 - <<'PY' 2>&1 | tee "$RUNNER_TEMP/3gx.log"
+          import struct, sys, hashlib
+
+          CORE = "Cores/azahar.libretro.framework/azahar.libretro"
+          orig = open(CORE, "rb").read()
+          data = bytearray(orig)
+          print("core:", CORE)
+          print("sha256 before:", hashlib.sha256(orig).hexdigest(), "size:", len(orig))
+
+          def u32(buf, o):
+              return struct.unpack_from("<I", buf, o)[0]
+
+          COND_BRANCH = (0x34000000, 0x35000000, 0x36000000, 0x37000000)
+
+          # PLG_LDR::OnProcessRun starts with:
+          #   ldrb wX, [xY, #0x78]!      <- plgldr_context.is_enabled
+          #   then either  cmp wX, #1 ; b.ne   or  cbz wX
+          # That branch jumps to the early return when the loader is disabled.
+          hits = []
+          ldrb_sites = []
+          for o in range(0, len(data) - 12, 4):
+              a = u32(data, o)
+              if (a & 0xFFFFE000) != 0x38478000:
+                  continue
+              rt = a & 0x1F
+              b = u32(data, o + 4)
+              if len(ldrb_sites) < 5:
+                  ldrb_sites.append("0x%x: %s" % (o, bytes(data[o:o + 16]).hex()))
+              if (b & 0xFFFFFC1F) == 0x7100041F and rt == ((b >> 5) & 0x1F):
+                  if (u32(data, o + 8) & 0xFF00001F) == 0x54000001:
+                      hits.append((o + 8, "cmp+b.ne"))
+                      continue
+              if (b & 0xFF000000) in (0x34000000, 0x35000000) and rt == (b & 0x1F):
+                  hits.append((o + 4, "cbz/cbnz"))
+
+          if len(hits) != 1:
+              print("candidates:", ldrb_sites)
+              print("::error title=3GX gate not found::expected exactly 1 gate, found %d: %s"
+                    % (len(hits), [hex(h[0]) for h in hits]))
+              sys.exit("ABORT: expected exactly 1 gate, found %d" % len(hits))
+
+          fo, form = hits[0]
+          print("gate at file offset 0x%x (%s), old bytes %s" % (fo, form, bytes(data[fo:fo + 4]).hex()))
+
+          data[fo:fo + 4] = b"\x1f\x20\x03\xd5"
+
+          diff = [k for k in range(len(orig)) if orig[k] != data[k]]
+          if len(diff) != 4:
+              print("::error title=3GX patch diff::expected 4 changed bytes, got %d" % len(diff))
+              sys.exit("ABORT: expected exactly 4 changed bytes, got %d" % len(diff))
+          print("changed bytes:", [hex(x) for x in diff])
+
+          if u32(data, fo) != 0xD503201F:
+              sys.exit("ABORT: gate is not a nop after patching")
+
+          pl = None
+          for k in range(1, 6):
+              o = fo + 4 * k
+              if (u32(data, o) & 0xFFFFFC00) == 0x3941E800:
+                  pl = o
+                  break
+          if pl is None:
+              print("::error title=3GX plugin_loaded check::not found after the gate")
+              sys.exit("ABORT: plugin_loaded check after the gate is missing")
+          nxt = u32(data, pl + 4)
+          if not ((nxt & 0xFF000010) == 0x54000000 or (nxt & 0x7E000000) in COND_BRANCH):
+              print("::error title=3GX plugin_loaded branch::not a conditional branch: 0x%08x" % nxt)
+              sys.exit("ABORT: plugin_loaded branch after the gate is missing")
+
+          open(CORE, "wb").write(bytes(data))
+          print("sha256 after: ", hashlib.sha256(data).hexdigest())
+          print("::notice title=3GX enabled::gate at 0x%x (%s) patched to nop; plugin_loaded check intact" % (fo, form))
+          print("OK: 3GX gate patched; plugin_loaded check intact")
+          PY
+
+      - name: Cap the iOS display link at 60 Hz
+        run: |
+          set -eux
+          F=Dependencies/Libretro/ui/drivers/cocoa/cocoa_common.m
+          grep -n 'setPreferredFrameRateRange' "$F"
+          sed -i '' 's/setPreferredFrameRateRange:CAFrameRateRangeDefault\]/setPreferredFrameRateRange:CAFrameRateRangeMake(60, 60, 60)]/' "$F"
+          grep -n 'setPreferredFrameRateRange' "$F"
+          if grep -q 'CAFrameRateRangeDefault' "$F"; then
+            echo "::error title=60Hz patch::replacement did not apply"
+            exit 1
+          fi
+          echo "display link capped at 60 Hz"
+
+      - name: Build
+        run: |
+          set -o pipefail
+          cd ManicEmu
+          xcodebuild \
+            -project ManicEmu.xcodeproj \
+            -scheme ManicEmuSideload \
+            -configuration SideloadRelease \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Package unsigned IPA
+        run: |
+          set -eux
+          APP=$(find "$RUNNER_TEMP/dd/Build/Products" -maxdepth 3 -name '*.app' | head -1)
+          echo "built: $APP"
+          mkdir -p "$RUNNER_TEMP/pkg/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/pkg/Payload/"
+          cd "$RUNNER_TEMP/pkg"
+          zip -qry "$RUNNER_TEMP/ManicEmu-allinone.ipa" Payload
+          ls -lh "$RUNNER_TEMP/ManicEmu-allinone.ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ManicEmu-allinone-ipa
+          path: ${{ runner.temp }}/ManicEmu-allinone.ipa
+          retention-days: 7
+
+      - name: Report failure as annotations
+        if: failure()
+        run: |
+          set -eu
+          emit() {
+            title="$1"; f="$2"
+            [ -f "$f" ] || return 0
+            msg=$(tail -c 1400 "$f" | tr -d '\r' | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+            echo "::error title=$title::$msg"
+          }
+          emit "3GX step output" "$RUNNER_TEMP/3gx.log"
+          if [ -f "$RUNNER_TEMP/build.log" ]; then
+            msg=$(grep -E 'error:|fatal error:|BUILD FAILED|Undefined symbol' "$RUNNER_TEMP/build.log" | head -15 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+            echo "::error title=build errors::$msg"
+          fi
