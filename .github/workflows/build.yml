@@ -203,6 +203,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/dd" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            -skipPackagePluginValidation -skipMacroValidation \
             build 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       - name: Package unsigned IPA
@@ -251,6 +252,8 @@ jobs:
           }
           emit "3GX step output" "$RUNNER_TEMP/3gx.log"
           if [ -f "$RUNNER_TEMP/build.log" ]; then
-            msg=$(grep -A 12 -E 'Could not resolve package dependencies|error:|fatal error:|BUILD FAILED|Undefined symbol' "$RUNNER_TEMP/build.log" | head -40 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+            msg=$(grep -A 12 -E 'Could not resolve package dependencies|error:|fatal error:|BUILD FAILED|Undefined symbol|The following build commands failed' "$RUNNER_TEMP/build.log" | head -40 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
             echo "::error title=build errors::$msg"
+            tailmsg=$(tail -c 1400 "$RUNNER_TEMP/build.log" | tr -d '\r' | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+            echo "::error title=build log tail::$tailmsg"
           fi
