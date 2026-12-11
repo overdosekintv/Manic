@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 240
     steps:
       - name: Checkout (submodules + LFS)
@@ -18,7 +18,10 @@ jobs:
           submodules: recursive
 
       - name: Xcode version
-        run: xcodebuild -version
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          echo "::notice title=workflow version::v11 (runner xcode-27)"
 
       - name: Check core binaries were really fetched (LFS)
         run: |
