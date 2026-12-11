@@ -21,7 +21,7 @@ jobs:
         run: |
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
-          echo "::notice title=workflow version::v13 (runner xcode-27)"
+          echo "::notice title=workflow version::v14 shipped-core (runner xcode-27)"
 
       - name: Use the newest Xcode on the image
         run: |
@@ -102,15 +102,19 @@ jobs:
           echo "all local package paths present"
           ls Dependencies
 
-      - name: Swap in the upstream Azahar core
+      - name: Restore the shipped Azahar core from the official IPA
         run: |
           set -eux
-          curl -fL --retry 3 -o "$RUNNER_TEMP/azahar.zip" \
-            https://buildbot.libretro.com/nightly/apple/ios-arm64/latest/azahar_libretro.dylib.zip
-          unzip -o -q "$RUNNER_TEMP/azahar.zip" -d "$RUNNER_TEMP/azahar"
-          DYLIB=$(ls "$RUNNER_TEMP"/azahar/*.dylib | head -1)
-          file "$DYLIB"
-          cp "$DYLIB" Cores/azahar.libretro.framework/azahar.libretro
+          curl -fL --retry 3 -o "$RUNNER_TEMP/manicemu.ipa" \
+            https://github.com/Manic-EMU/ManicEMU/releases/download/v2.0.2/ManicEMU.v2.0.2.SideloadJIT.ipa
+          mkdir -p "$RUNNER_TEMP/ipa"
+          unzip -q -o "$RUNNER_TEMP/manicemu.ipa" \
+            'Payload/ManicEmuSideload.app/Frameworks/azahar.libretro.framework/azahar.libretro' \
+            -d "$RUNNER_TEMP/ipa"
+          SRC="$RUNNER_TEMP/ipa/Payload/ManicEmuSideload.app/Frameworks/azahar.libretro.framework/azahar.libretro"
+          ls -l "$SRC"
+          shasum -a 256 "$SRC"
+          cp "$SRC" Cores/azahar.libretro.framework/azahar.libretro
           ls -la Cores/azahar.libretro.framework/
 
       - name: Enable the 3GX plugin loader in the Azahar core
