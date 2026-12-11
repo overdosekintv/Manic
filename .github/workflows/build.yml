@@ -21,7 +21,7 @@ jobs:
         run: |
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
-          echo "::notice title=workflow version::v12 (runner xcode-27)"
+          echo "::notice title=workflow version::v13 (runner xcode-27)"
 
       - name: Use the newest Xcode on the image
         run: |
@@ -203,6 +203,27 @@ jobs:
             exit 1
           fi
           echo "display link capped at 60 Hz"
+
+      - name: Add the missing Cipher key the source references
+        run: |
+          set -eu
+          python3 - <<'PY'
+          p = "ManicEmu/ManicEmu/Sources/Base/Cipher.swift"
+          s = open(p).read()
+          if "CoverTranslate" in s:
+              print("CoverTranslate already present")
+          else:
+              anchor = '        static let RetroAPI = ""'
+              if anchor not in s:
+                  print("::error title=Cipher.swift::anchor line not found")
+                  raise SystemExit(1)
+              s = s.replace(anchor, anchor + '\n        static let CoverTranslate = ""', 1)
+              open(p, "w").write(s)
+              print("::notice title=Cipher.swift::added the missing CoverTranslate key (empty, like every other key)")
+          if "CoverTranslate" not in open(p).read():
+              print("::error title=Cipher.swift::patch did not apply")
+              raise SystemExit(1)
+          PY
 
       - name: Build
         run: |
