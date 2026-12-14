@@ -240,6 +240,10 @@ class LibretroCoreConfigsView: BaseView {
                                                            color: R.Color.LabelSecondary,
                                                            font: R.Font.Footnote(),
                                                            numberOfLines: 0)))
+                headerTexts.append(.init(attributes: .init(text: CoreConfigFile.shared.lastReport().summary,
+                                                           color: R.Color.LabelSecondary,
+                                                           font: R.Font.Footnote(),
+                                                           numberOfLines: 0)))
             }
             
             if !category.title.isEmpty {
@@ -558,3 +562,4 @@ extension LibretroCoreConfigsView: ShowableView {
         hideCompletion?(changeConfigs)
     }
 }
+
