@@ -584,10 +584,203 @@ enum SpecialCoreOption: String {
         if game.gameType == .psp, !LibretroCore.jitAvailable() || !game.jit {
             resolvedCoreConfigs[Self.ppsspp_software_rendering_jit.rawValue] = "disabled"
         }
+        // Documents/Config/*.ini をUI設定の上に重ねる(ファイルが最優先)
+        resolvedCoreConfigs += CoreConfigFile.shared.overlay(game: game)
         return resolvedCoreConfigs
     }
     
     static func ppssppServerAddressConfig(index: String) -> Self? {
         return SpecialCoreOption(rawValue: "ppsspp_pro_ad_hoc_server_address\(index)")
+    }
+}
+
+
+// MARK: - コア設定ファイル (Documents/Config/*.ini)
+
+/// `Documents/Config/` のINIからコアオプションを読み、アプリのUI設定の上に重ねる。
+/// 優先順位: コア既定 < アプリのUI設定 < ファイル
+final class CoreConfigFile {
+    static let shared = CoreConfigFile()
+
+    struct Report {
+        var fileNames: [String] = []
+        var applied = 0
+        var unknownKeys = 0
+        var resetValues = 0
+        var rejectedByJIT = 0
+        var broken = false
+
+        var summary: String {
+            if fileNames.isEmpty {
+                return broken ? "設定ファイル: 読めませんでした(既定で動作)"
+                              : "設定ファイル: なし(既定で動作)"
+            }
+            var text = "読込: " + fileNames.joined(separator: " + ")
+            text += " / 適用\(applied)・無視\(unknownKeys)・既定に戻した\(resetValues)"
+            if rejectedByJIT > 0 { text += "・JIT無効のため却下\(rejectedByJIT)" }
+            if broken { text += "・読めないファイルあり" }
+            return text
+        }
+    }
+
+    /// コアが受け付けるキー。Azaharの既定値ファイル(System.core/Azahar.opt)と
+    /// ManicEmu独自オプション(SpecialCoreOption)から作った一覧。
+    /// コア側のキー名が変わったらここも更新する。
+    private static let knownKeys: Set<String> = [
+        "citra_analog_function", "citra_audio_emulation", "citra_cpu_scale",
+        "citra_cpu_clock_percentage", "citra_custom_layout_config", "citra_custom_textures",
+        "citra_deadzone", "citra_dump_textures", "citra_graphics_api", "citra_input_type",
+        "citra_is_new_3ds", "citra_language", "citra_large_screen_proportion",
+        "citra_layout_option", "citra_motion_enabled", "citra_motion_rotation",
+        "citra_motion_sensitivity", "citra_mouse_touchscreen", "citra_region_value",
+        "citra_render_touchscreen", "citra_resolution_factor", "citra_swap_screen",
+        "citra_swap_screen_mode", "citra_texture_filter", "citra_texture_sampling",
+        "citra_touch_touchscreen", "citra_use_acc_mul", "citra_shaders_accurate_mul",
+        "citra_use_cpu_jit", "citra_use_fastinterp", "citra_use_hw_shader_cache",
+        "citra_use_disk_shader_cache", "citra_use_hw_shaders", "citra_use_hw_shader",
+        "citra_use_libretro_save_path", "citra_use_shader_jit", "citra_use_virtual_sd",
+        "citra_required_online_lle_modules",
+    ]
+
+    /// 真偽値として扱うキー(enabled / disabled に正規化する)
+    private static let boolKeys: Set<String> = [
+        "citra_use_cpu_jit", "citra_use_fastinterp", "citra_use_shader_jit",
+        "citra_use_hw_shaders", "citra_use_hw_shader", "citra_use_acc_mul",
+        "citra_shaders_accurate_mul", "citra_use_hw_shader_cache",
+        "citra_use_disk_shader_cache", "citra_custom_textures", "citra_dump_textures",
+        "citra_use_virtual_sd", "citra_touch_touchscreen", "citra_mouse_touchscreen",
+        "citra_render_touchscreen", "citra_motion_enabled",
+        "citra_required_online_lle_modules",
+    ]
+
+    /// 数値として扱うキーと許容範囲
+    private static let numberKeys: [String: ClosedRange<Int>] = [
+        "citra_resolution_factor": 0...18,
+        "citra_cpu_scale": 5...400,
+        "citra_cpu_clock_percentage": 5...400,
+        "citra_deadzone": 0...100,
+    ]
+
+    /// JITが無いときに有効化を拒否するキー
+    private static let jitOnlyKeys: Set<String> = ["citra_use_cpu_jit", "citra_use_shader_jit"]
+
+    private var cachedFingerprint = ""
+    private var cachedValues: [String: String] = [:]
+    private var cachedReport = Report()
+    private let lock = NSLock()
+
+    /// Documents/Config のパス
+    static var directory: String {
+        R.Path.Document.appendingPathComponent("Config")
+    }
+
+    /// フォルダが無ければ作る(初回起動時)
+    static func prepareDirectory() {
+        let path = directory
+        if !FileManager.default.fileExists(atPath: path) {
+            try? FileManager.default.createDirectory(atPath: path,
+                                                     withIntermediateDirectories: true)
+        }
+    }
+
+    /// 直近の読み込み結果(画面表示用)
+    func lastReport() -> Report {
+        lock.lock(); defer { lock.unlock() }
+        return cachedReport
+    }
+
+    /// ファイル由来の設定。UI設定のあとに重ねる。
+    func overlay(game: Game) -> [String: String] {
+        guard game.isAzahar3DS else { return [:] }
+        Self.prepareDirectory()
+
+        let isJIT = LibretroCore.jitAvailable() && game.jit
+        let names = ["core_common.ini", isJIT ? "core_jit_on.ini" : "core_jit_off.ini"]
+
+        // ファイルが変わっていなければ前回の結果を使う
+        var fingerprint = isJIT ? "jit" : "nojit"
+        for name in names {
+            let path = Self.directory.appendingPathComponent(name)
+            if let attributes = try? FileManager.default.attributesOfItem(atPath: path) {
+                fingerprint += "|\(name):\(attributes[.size] ?? 0):\(attributes[.modificationDate] ?? "")"
+            } else {
+                fingerprint += "|\(name):-"
+            }
+        }
+
+        lock.lock(); defer { lock.unlock() }
+        if fingerprint == cachedFingerprint { return cachedValues }
+
+        var values: [String: String] = [:]
+        var appliedKeys = Set<String>()
+        var report = Report()
+
+        for name in names {
+            let path = Self.directory.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: path) else { continue }
+
+            guard let ini = try? INIFile(fileName: path) else {
+                // 壊れていたら .bad にリネームして既定で動かす
+                let badPath = path + ".bad"
+                try? FileManager.default.removeItem(atPath: badPath)
+                try? FileManager.default.moveItem(atPath: path, toPath: badPath)
+                report.broken = true
+                continue
+            }
+            report.fileNames.append(name)
+
+            for section in ini.sectionList {
+                guard let keys = ini.keyList[section] else { continue }
+                for rawKey in keys {
+                    let key = rawKey.trimmingCharacters(in: .whitespaces)
+                    guard Self.knownKeys.contains(key) else {
+                        report.unknownKeys += 1
+                        continue
+                    }
+                    var value = ini.readString(section, key, "")
+                        .trimmingCharacters(in: .whitespaces)
+                    guard !value.isEmpty else {
+                        report.resetValues += 1
+                        continue
+                    }
+
+                    if Self.boolKeys.contains(key) {
+                        let lowered = value.lowercased()
+                        if ["enabled", "1", "true", "on", "yes"].contains(lowered) {
+                            value = "enabled"
+                        } else if ["disabled", "0", "false", "off", "no"].contains(lowered) {
+                            value = "disabled"
+                        } else {
+                            report.resetValues += 1
+                            continue
+                        }
+                    }
+
+                    if let range = Self.numberKeys[key] {
+                        guard let number = Int(value), range.contains(number) else {
+                            report.resetValues += 1
+                            continue
+                        }
+                        value = String(number)
+                    }
+
+                    // JITが無いときにJITを有効化しようとしたら却下
+                    if !isJIT && Self.jitOnlyKeys.contains(key) && value == "enabled" {
+                        report.rejectedByJIT += 1
+                        continue
+                    }
+
+                    values[key] = value
+                    appliedKeys.insert(key)
+                }
+            }
+        }
+
+        report.applied = appliedKeys.count
+        cachedFingerprint = fingerprint
+        cachedValues = values
+        cachedReport = report
+        Log.info("[CoreConfig] \(report.summary)")
+        return values
     }
 }
